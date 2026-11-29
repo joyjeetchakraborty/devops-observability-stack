@@ -1,0 +1,191 @@
+# DevOps Observability Stack v2: all-in-one Docker monitoring dashboard
+# Start:  cp .env.example .env && docker compose up -d
+# Grafana: http://localhost:3000
+
+name: observability
+
+x-defaults: &defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+
+  # ---------- Monitoring core ----------
+
+  prometheus:
+    <<: *defaults
+    image: prom/prometheus:v3.16.0
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"   # localhost only, never public
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 512M }
+    networks: [monitoring]
+
+  grafana:
+    <<: *defaults
+    image: grafana/grafana:13.3.2
+    container_name: grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_USERS_DEFAULT_THEME: dark
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/docker-monitoring.json
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "${GRAFANA_BIND:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 512M }
+    networks: [monitoring]
+
+  cadvisor:
+    <<: *defaults
+    image: ghcr.io/google/cadvisor:v0.61.1
+    container_name: cadvisor
+    privileged: true
+    devices:
+      - /dev/kmsg
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=15s
+      - --store_container_labels=false
+      - --disable_metrics=percpu,sched,tcp,udp,hugetlb,referenced_memory,cpu_topology,resctrl,advtcp
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    # No host port: only Prometheus reaches it, over the internal network.
+    deploy:
+      resources:
+        limits: { cpus: "0.30", memory: 256M }
+    networks: [monitoring]
+
+  node-exporter:
+    <<: *defaults
+    image: prom/node-exporter:v1.13.1
+    container_name: node-exporter
+    pid: host
+    command:
+      - --path.rootfs=/host
+    volumes:
+      - /:/host:ro,rslave
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9100/metrics"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "0.20", memory: 128M }
+    networks: [monitoring]
+
+  # ---------- Demo workloads (generate real metrics) ----------
+
+  demo-nginx:
+    <<: *defaults
+    image: nginx:1.29.8-alpine
+    container_name: demo-nginx
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 64M }
+    networks: [demo]
+
+  demo-redis:
+    <<: *defaults
+    image: redis:8.12.0-alpine
+    container_name: demo-redis
+    command: ["redis-server", "--save", "", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 96M }
+    networks: [demo]
+
+  demo-api:
+    <<: *defaults
+    build: ./demo/app
+    image: observability-demo-api:1.0
+    container_name: demo-api
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 128M }
+    networks: [demo]
+
+  demo-loadgen:
+    <<: *defaults
+    image: redis:8.12.0-alpine   # reused for redis-benchmark; busybox wget is built in
+    container_name: demo-loadgen
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "load generator started"
+        while true; do
+          for i in $$(seq 1 50); do wget -qO- http://demo-nginx/ >/dev/null 2>&1; done
+          wget -qO- "http://demo-api:8000/work?n=$${API_WORK:-200000}" >/dev/null 2>&1
+          redis-benchmark -h demo-redis -q -n 2000 -c 5 -t set,get >/dev/null 2>&1
+          sleep $${LOAD_INTERVAL:-5}
+        done
+    environment:
+      API_WORK: ${DEMO_API_WORK:-200000}
+      LOAD_INTERVAL: ${DEMO_LOAD_INTERVAL:-5}
+    depends_on: [demo-nginx, demo-redis, demo-api]
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 64M }
+    networks: [demo]
+
+networks:
+  monitoring:
+  demo:
+
+volumes:
+  prometheus_data:
+  grafana_data:

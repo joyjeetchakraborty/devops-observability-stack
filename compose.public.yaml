@@ -1,0 +1,59 @@
+# Public read-only mode: adds Caddy (HTTPS) and anonymous Viewer access to Grafana.
+# Use together with the base file:
+#   docker compose -f compose.yaml -f compose.public.yaml up -d
+#
+# Visitors get the dashboard read-only. The login page and admin pages are
+# blocked at the proxy; administer Grafana on the host at http://127.0.0.1:3000
+# (over an SSH tunnel when it runs on a server).
+
+services:
+
+  grafana:
+    environment:
+      GF_SERVER_ROOT_URL: https://${DOMAIN:?Set DOMAIN in .env}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_NAME: "Main Org."
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_ANONYMOUS_HIDE_VERSION: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_USERS_VIEWERS_CAN_EDIT: "false"
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_ALLOW_EMBEDDING: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    container_name: caddy
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      grafana:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 64M }
+    networks: [monitoring]
+
+volumes:
+  caddy_data:
+  caddy_config:
