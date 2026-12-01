@@ -1,0 +1,140 @@
+# Unit tests for the alert rules. Run with:
+#   docker run --rm -v "$PWD/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+#     prom/prometheus:v3.16.0 test rules /etc/prometheus/tests/alerts.test.yml
+
+rule_files:
+  - ../rules/alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+
+  # A container that stops is reported after the 1-minute "for:" window; a running one is not.
+  - interval: 15s
+    input_series:
+      - series: 'container_last_seen{name="demo-redis"}'
+        values: '0+15x8'            # seen until t=2m, then stops
+      - series: 'container_last_seen{name="demo-nginx"}'
+        values: '0+15x40'           # keeps running
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ContainerDown
+        exp_alerts: []              # down for 1m, still inside the "for:" window
+      - eval_time: 5m
+        alertname: ContainerDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              name: demo-redis
+            exp_annotations:
+              summary: "Container demo-redis is down"
+              description: "demo-redis has not been seen by cAdvisor for 3m 0s."
+
+  # Sustained CPU above 90% of the limit alerts; a spike shorter than the "for:" window does not.
+  - interval: 15s
+    input_series:
+      - series: 'container_cpu_usage_seconds_total{name="demo-api"}'
+        values: '1000+7.125x60'     # 0.475 cores used against a 0.5-core limit = 95%
+      - series: 'container_spec_cpu_quota{name="demo-api"}'
+        values: '50000x60'
+      - series: 'container_spec_cpu_period{name="demo-api"}'
+        values: '100000x60'
+      - series: 'container_cpu_usage_seconds_total{name="demo-nginx"}'
+        values: '1000+1x20 1027.125+7.125x27 1220.5+1x11'   # 95% from 5m to 12m, then quiet
+      - series: 'container_spec_cpu_quota{name="demo-nginx"}'
+        values: '50000x60'
+      - series: 'container_spec_cpu_period{name="demo-nginx"}'
+        values: '100000x60'
+      - series: 'container_cpu_usage_seconds_total{name="no-limit"}'
+        values: '1000+15x60'        # busy, but has no CPU limit to compare against
+    alert_rule_test:
+      - eval_time: 12m              # demo-nginx has been above 90% for under 5m: pending, not firing
+        alertname: ContainerHighCPU
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              name: demo-api
+            exp_annotations:
+              summary: "Container demo-api CPU above 90% of its limit"
+              description: "demo-api has used 95% of its CPU limit for 5 minutes."
+
+  # Memory close to the container limit.
+  - interval: 1m
+    input_series:
+      - series: 'container_memory_working_set_bytes{name="demo-redis"}'
+        values: '92000000x10'
+      - series: 'container_spec_memory_limit_bytes{name="demo-redis"}'
+        values: '100000000x10'
+      - series: 'container_memory_working_set_bytes{name="demo-nginx"}'
+        values: '10000000x10'
+      - series: 'container_spec_memory_limit_bytes{name="demo-nginx"}'
+        values: '64000000x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: ContainerMemoryNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              name: demo-redis
+            exp_annotations:
+              summary: "Container demo-redis memory above 90% of its limit"
+              description: "demo-redis is at 92% of its memory limit and may be OOM-killed."
+
+  # Host CPU, memory and disk.
+  - interval: 1m
+    input_series:
+      - series: 'node_cpu_seconds_total{instance="node-exporter:9100", cpu="0", mode="idle"}'
+        values: '1000+3x20'         # idle 5% of the time = 95% busy
+      - series: 'node_memory_MemAvailable_bytes{instance="node-exporter:9100"}'
+        values: '500000000x20'
+      - series: 'node_memory_MemTotal_bytes{instance="node-exporter:9100"}'
+        values: '8000000000x20'
+      - series: 'node_filesystem_avail_bytes{instance="node-exporter:9100", mountpoint="/", fstype="ext4"}'
+        values: '3000000000x20'
+      - series: 'node_filesystem_size_bytes{instance="node-exporter:9100", mountpoint="/", fstype="ext4"}'
+        values: '100000000000x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HostHighCPU
+        exp_alerts:
+          - exp_labels: { severity: warning, instance: "node-exporter:9100" }
+            exp_annotations:
+              summary: "Host CPU above 90%"
+              description: "Host CPU on node-exporter:9100 has been at 95% for 10 minutes."
+      - eval_time: 15m
+        alertname: HostMemoryHigh
+        exp_alerts:
+          - exp_labels: { severity: warning, instance: "node-exporter:9100" }
+            exp_annotations:
+              summary: "Host memory above 90%"
+              description: "Host memory on node-exporter:9100 is at 94%."
+      - eval_time: 15m
+        alertname: HostDiskSpaceLow
+        exp_alerts:
+          - exp_labels: { severity: warning, instance: "node-exporter:9100", mountpoint: "/", fstype: "ext4" }
+            exp_annotations:
+              summary: "Root disk above 90%"
+              description: "The root filesystem on node-exporter:9100 is 97% full."
+      - eval_time: 15m
+        alertname: HostDiskSpaceCritical
+        exp_alerts:
+          - exp_labels: { severity: critical, instance: "node-exporter:9100", mountpoint: "/", fstype: "ext4" }
+            exp_annotations:
+              summary: "Root disk above 95%"
+              description: "The root filesystem on node-exporter:9100 is 97% full. Free space now."
+
+  # A scrape target that stops responding.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="cadvisor", instance="cadvisor:8080"}'
+        values: '1x4 0x12'
+      - series: 'up{job="node-exporter", instance="node-exporter:9100"}'
+        values: '1x16'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: TargetDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: cadvisor, instance: "cadvisor:8080" }
+            exp_annotations:
+              summary: "Scrape target cadvisor is down"
+              description: "Prometheus cannot scrape cadvisor:8080 (cadvisor). Its metrics and alerts are blind until it is back."

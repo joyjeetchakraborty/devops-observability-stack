@@ -23,10 +23,28 @@ jobs:
           docker compose -f compose.yaml -f compose.public.yaml config --quiet
           echo "Compose files are valid"
 
-      - name: Prometheus config
+      - name: Prometheus config and alert rules
         run: |
-          docker run --rm -v "$PWD/prometheus:/cfg:ro" --entrypoint promtool \
-            prom/prometheus:v3.16.0 check config /cfg/prometheus.yml
+          promtool() {
+            docker run --rm -v "$PWD/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+              prom/prometheus:v3.16.0 "$@"
+          }
+          promtool check config /etc/prometheus/prometheus.yml
+          promtool check rules /etc/prometheus/rules/alerts.yml
+          promtool test rules /etc/prometheus/tests/alerts.test.yml
+
+      - name: Alertmanager config (no channels, and all channels)
+        run: |
+          check() {
+            docker run --rm "$@" -v "$PWD/alertmanager:/etc/alertmanager:ro" --entrypoint /bin/sh \
+              prom/alertmanager:v0.35.1 -c \
+              'sh /etc/alertmanager/render-config.sh /tmp/am.yml && amtool check-config /tmp/am.yml'
+          }
+          check
+          check -e ALERT_EMAIL_TO=ops@example.com -e SMTP_SMARTHOST=smtp.example.com:587 \
+                -e SMTP_USERNAME=ops@example.com -e "SMTP_PASSWORD=it's a secret" \
+                -e SLACK_WEBHOOK_URL=https://hooks.slack.com/services/T0/B0/X -e "SLACK_CHANNEL=#alerts" \
+                -e ALERT_WEBHOOK_URL=http://example.com/hook
 
       - name: Caddyfile
         run: |
@@ -82,11 +100,35 @@ jobs:
           echo "Demo containers seen by cAdvisor: $count"
           [ "$count" -ge 4 ]
 
+      - name: Alertmanager is up and receiving from Prometheus
+        run: |
+          curl -sf localhost:9093/-/healthy
+          curl -s localhost:9090/api/v1/alertmanagers | jq -e '.data.activeAlertmanagers | length == 1'
+          groups=$(curl -s localhost:9090/api/v1/rules | jq '.data.groups | length')
+          echo "Rule groups loaded: $groups"
+          [ "$groups" -eq 3 ]
+
+      - name: A stopped container raises ContainerDown end to end
+        run: |
+          docker compose stop demo-redis
+          for i in $(seq 1 30); do
+            if curl -s localhost:9093/api/v2/alerts \
+                | jq -e '.[] | select(.labels.alertname == "ContainerDown" and .labels.name == "demo-redis")' > /dev/null; then
+              echo "ContainerDown for demo-redis reached Alertmanager after ~$((i * 10))s"
+              docker compose start demo-redis
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Alert never reached Alertmanager"; curl -s localhost:9090/api/v1/alerts | jq .
+          exit 1
+
       - name: Grafana has the data source and dashboard
         run: |
           curl -sf -u admin:ci-test-password localhost:3000/api/health | jq .
           curl -sf -u admin:ci-test-password localhost:3000/api/datasources/uid/prometheus | jq -e '.name == "Prometheus"'
-          curl -sf -u admin:ci-test-password localhost:3000/api/dashboards/uid/docker-monitoring | jq -e '.dashboard.title'
+          curl -sf -u admin:ci-test-password localhost:3000/api/dashboards/uid/docker-monitoring \
+            | jq -e '.dashboard.title and ([.dashboard.panels[].title] | index("Firing alerts"))'
 
       - name: Logs on failure
         if: failure()
