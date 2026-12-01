@@ -30,6 +30,32 @@ Open http://localhost:9090/targets and read the error next to the target.
 3. Is the **Container** filter set to containers that exist? Reset it to **All**.
 4. Test the data source: **Connections → Data sources → Prometheus → Save & test**.
 
+## An alert stays pending or never fires
+
+1. Check the rule at http://localhost:9090/alerts. **Pending** means the condition is true but its `for:` window (1–10 minutes) hasn't passed yet; that's working as designed.
+2. Not even pending? Run the rule's expression on the **Graph** page at http://localhost:9090. No result means the condition isn't true or the metric is missing (for example, `ContainerHighCPU` only covers containers with a CPU limit).
+3. Rules loaded at all? `curl -s localhost:9090/api/v1/rules | jq '.data.groups[].name'` should list `containers`, `host` and `monitoring`. If not, `docker compose logs prometheus` shows the rule-file error.
+
+## The alert fires but no notification arrives
+
+1. See which channels are on: `docker compose logs alertmanager | grep render-config`. If it says `none`, the `.env` values didn't reach the container; run `docker compose up -d alertmanager` after editing `.env` (a plain `restart` doesn't re-read `.env`).
+2. Read the delivery error: `docker compose logs alertmanager | grep -i notify`.
+3. **Gmail:** `535 Username and Password not accepted` means you used your normal password. Create an app password (needs 2-Step Verification) and use `smtp.gmail.com:587`.
+4. **A `$` in a password** is read by Compose as a variable. Write it as `$$` in `.env`.
+5. Is the alert silenced or inhibited? The Alertmanager UI shows silences, and `TargetDown` for cAdvisor deliberately hides `ContainerDown`.
+6. The first notification waits about 30 seconds (`group_wait`) to group related alerts.
+
+## Alertmanager keeps restarting
+
+`docker compose logs alertmanager` shows the reason:
+
+- **`render-config.sh: not found` or `$'\r'`:** the script has Windows line endings. Fix with `sed -i 's/\r$//' alertmanager/render-config.sh`.
+- **A config error from Alertmanager:** usually an odd character in a `.env` value. Check that each URL starts with `https://` (or `http://`) and that `SMTP_SMARTHOST` is `host:port`.
+
+## Every container shows ContainerDown at once
+
+cAdvisor itself is down, so no container is being seen. Only `TargetDown` (job `cadvisor`) is notified; the `ContainerDown` alerts are inhibited. Fix cAdvisor (see [A Prometheus target is DOWN](#a-prometheus-target-is-down)) and they clear.
+
 ## cAdvisor or Node Exporter fails on Docker Desktop (macOS / Windows)
 
 These exporters read the host's `/sys`, `/proc` and the Docker data directory, which Docker Desktop hides inside its VM. Typical errors mention `rslave`, `/dev/kmsg` or `/dev/disk`.

@@ -47,7 +47,7 @@ Approximate on-demand prices for **ap-south-1 (Mumbai)** or **us-east-1**. Check
    | HTTP | 80 | 0.0.0.0/0 | Let's Encrypt challenge and redirect to HTTPS |
    | HTTPS | 443 (TCP and UDP) | 0.0.0.0/0 | Public dashboard (UDP for HTTP/3) |
 
-   Don't open 3000, 9090, 8080 or 9100.
+   Don't open 3000, 9090, 9093, 8080 or 9100.
 
 5. **Elastic IP (optional):** allocate one and associate it, so the address survives stop/start.
 
@@ -93,17 +93,17 @@ Open `https://monitor.example.com`: the dashboard loads with a trusted certifica
 Grafana's login is blocked on the public site. Use an SSH tunnel:
 
 ```bash
-ssh -i your-key.pem -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 ubuntu@<public-ip>
+ssh -i your-key.pem -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 ubuntu@<public-ip>
 ```
 
-Then open http://localhost:3000 and http://localhost:9090 on your own machine.
+Then open http://localhost:3000, http://localhost:9090 and http://localhost:9093 (Alertmanager) on your own machine.
 
 ## 8. Verify
 
 - [ ] `https://<domain>` shows the dashboard without logging in
 - [ ] `https://<domain>/login`, `/admin` and `/explore` return "Not available on the public demo."
 - [ ] `http://<domain>` redirects to HTTPS
-- [ ] Ports 3000, 9090, 8080 and 9100 are unreachable from outside (`nc -zv <public-ip> 9090` fails)
+- [ ] Ports 3000, 9090, 9093, 8080 and 9100 are unreachable from outside (`nc -zv <public-ip> 9090` fails)
 - [ ] After `sudo reboot`, every container comes back and the dashboard keeps its history
 
 ## 9. Tear down
