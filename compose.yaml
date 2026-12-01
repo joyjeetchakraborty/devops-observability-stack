@@ -25,7 +25,7 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}
     volumes:
-      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus:/etc/prometheus:ro             # prometheus.yml and rules/
       - prometheus_data:/prometheus
     ports:
       - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"   # localhost only, never public
@@ -37,6 +37,45 @@ services:
     deploy:
       resources:
         limits: { cpus: "0.50", memory: 512M }
+    networks: [monitoring]
+
+  alertmanager:
+    <<: *defaults
+    image: prom/alertmanager:v0.35.1
+    container_name: alertmanager
+    # The config is built from .env at start (see alertmanager/render-config.sh),
+    # so notification secrets never live in the repository.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        sh /etc/alertmanager/render-config.sh /tmp/alertmanager.yml &&
+        exec /bin/alertmanager
+        --config.file=/tmp/alertmanager.yml
+        --storage.path=/alertmanager
+        --web.external-url=${ALERTMANAGER_EXTERNAL_URL:-http://localhost:9093}
+    environment:
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      SMTP_SMARTHOST: ${SMTP_SMARTHOST:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-true}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      SLACK_CHANNEL: ${SLACK_CHANNEL:-}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"   # localhost only, never public
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9093/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "0.20", memory: 128M }
     networks: [monitoring]
 
   grafana:
@@ -188,4 +227,5 @@ networks:
 
 volumes:
   prometheus_data:
+  alertmanager_data:
   grafana_data:
